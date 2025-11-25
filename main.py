@@ -66,6 +66,23 @@ class ExpenseRequest(BaseModel):
     additional_comments: str = Field(alias="description")
     amount: float
 
+class DeleteExpenseRequest(BaseModel):
+    user_id: int
+    expense_id: int
+
+class ToggleTakeBackRequest(BaseModel):
+    user_id: int
+    expense_id: int
+    take_back: bool
+
+def _resolve_user_id(current):
+    if isinstance(current, int):
+        return current
+    if isinstance(current, dict) and "user_id" in current:
+        return current["user_id"]
+    raise HTTPException(status_code=401, detail="Invalid session")
+
+
 # --- Apply rate limit to login route ---
 @app.post("/login")
 @limiter.limit("5/minute")
@@ -169,7 +186,8 @@ async def validate_session(current=Depends(get_current_user), authorization: str
     return {
         "status": "success",
         "user": row[0],
-        "token": session_token
+        "token": session_token,
+        "user_id": user_id,
     }
 
 # Caching of CXE file (Config)
@@ -518,7 +536,7 @@ async def get_expense_feed(
         cursor.execute(f"SELECT COUNT(*) FROM expenses WHERE {where_clause}", tuple(params))
         total_records = cursor.fetchone()[0] or 0
         total_pages = (total_records + limit - 1) // limit
-        print(total_records,total_pages)
+        # print(total_records,total_pages)
 
         # ✅ Pagination logic
         offset = (page - 1) * limit
@@ -535,7 +553,7 @@ async def get_expense_feed(
         rows = cursor.fetchall()
         conn.close()
         
-        print("Rows",rows)
+        # print("Rows",rows)
 
         # ✅ Format expense list
         expenses = []
@@ -557,23 +575,23 @@ async def get_expense_feed(
                 "month": month_abbrv,
                 "day": day_str
             })
-            print("Expenses",expenses)
+            # print("Expenses",expenses)
 
         # ✅ Pagination: hasMore logic
         has_more = page < total_pages
-        print(has_more)
+        # print(has_more)
         
-        print({
-            "status": "success",
-            "data": {
-                "page": page,
-                "limit": limit,
-                "totalPages": total_pages,
-                "hasMore": has_more,
-                "currency": "INR",
-                "expenses": expenses
-            }
-        })
+        # print({
+        #     "status": "success",
+        #     "data": {
+        #         "page": page,
+        #         "limit": limit,
+        #         "totalPages": total_pages,
+        #         "hasMore": has_more,
+        #         "currency": "INR",
+        #         "expenses": expenses
+        #     }
+        # })
 
         # ✅ Final success response
         return {
@@ -624,6 +642,78 @@ def download_db(request: Request, current_user: dict = Depends(get_current_user)
         filename="expense_tracker.db",
         media_type="application/octet-stream"
     )
+
+@app.patch("/expense/delete")
+async def delete_expense(req: DeleteExpenseRequest, current_user=Depends(get_current_user)):
+    curr_user_id = _resolve_user_id(current_user)
+
+    if req.user_id != curr_user_id:
+        return error_response("Unauthorized", code="UNAUTHORIZED", details="User mismatch")
+
+    try:
+        conn = sqlite3.connect("expense_tracker.db")
+        cursor = conn.cursor()
+
+        # Verify expense belongs to user
+        cursor.execute("SELECT is_active FROM expenses WHERE id=? AND user_id=?", (req.expense_id, req.user_id))
+        row = cursor.fetchone()
+
+        if not row:
+            conn.close()
+            return error_response("Expense not found", code="NOT_FOUND")
+
+        if row[0] == 0:
+            conn.close()
+            return error_response("Already deleted", code="ALREADY_INACTIVE")
+
+        # Soft delete
+        cursor.execute(
+            "UPDATE expenses SET is_active=0, updated=? WHERE id=? AND user_id=?",
+            (datetime.now().isoformat(), req.expense_id, req.user_id)
+        )
+        conn.commit()
+        conn.close()
+
+        return {"status": "success"}
+
+    except Exception as e:
+        return error_response("Delete failed", code="SERVER_ERROR", details=str(e))
+
+
+@app.patch("/expense/take-back")
+async def toggle_take_back(req: ToggleTakeBackRequest, current_user=Depends(get_current_user)):
+    curr_user_id = _resolve_user_id(current_user)
+
+    if req.user_id != curr_user_id:
+        return error_response("Unauthorized", code="UNAUTHORIZED", details="User mismatch")
+
+    try:
+        conn = sqlite3.connect("expense_tracker.db")
+        cursor = conn.cursor()
+
+        # Verify expense
+        cursor.execute("SELECT is_active FROM expenses WHERE id=? AND user_id=?", (req.expense_id, req.user_id))
+        row = cursor.fetchone()
+
+        if not row:
+            conn.close()
+            return error_response("Expense not found", code="NOT_FOUND")
+
+        # Update is_take_back
+        cursor.execute(
+            "UPDATE expenses SET is_take_back=?, updated=? WHERE id=? AND user_id=?",
+            (1 if req.take_back else 0, datetime.now().isoformat(), req.expense_id, req.user_id)
+        )
+
+        conn.commit()
+        conn.close()
+
+        return {"status": "success"}
+
+    except Exception as e:
+        return error_response("Operation failed", code="SERVER_ERROR", details=str(e))
+
+
 
 # Upload file (Don't touch)
 # @app.post("/upload-db", tags=["Admin"])
